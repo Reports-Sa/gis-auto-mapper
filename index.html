@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Auto-Deed GIS | المهندس غازي أحمد</title>
+    
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@300;400;500;700&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+    
+    <style>
+        body { font-family: 'IBM Plex Sans Arabic', sans-serif; background-color: #020408; color: #fff; overflow: hidden; }
+        .font-mono { font-family: 'JetBrains Mono', monospace; }
+        
+        /* Glassmorphism Dock */
+        .glass-dock {
+            background: rgba(15, 23, 42, 0.95);
+            backdrop-filter: blur(16px);
+            border: 1px solid rgba(56, 189, 248, 0.2);
+            box-shadow: 0 0 50px rgba(0,0,0,0.8);
+        }
+        
+        .gis-grid {
+            background-color: #020408;
+            background-image: 
+                linear-gradient(rgba(34, 211, 238, 0.05) 1px, transparent 1px), 
+                linear-gradient(90deg, rgba(34, 211, 238, 0.05) 1px, transparent 1px);
+            background-size: 50px 50px; 
+        }
+        .no-select { user-select: none; }
+        .neon-text { text-shadow: 0 0 8px rgba(34, 211, 238, 0.8); }
+        .neon-stroke { filter: drop-shadow(0 0 3px #22d3ee) drop-shadow(0 0 5px #22d3ee); }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState } = React;
+
+        // --- 1. ENGINE ---
+        const parseDimension = (text, directionKeywords) => {
+            const dirRegex = new RegExp(`(?:${directionKeywords.join('|')}).*?([\\.\\n]|$)`, 'i');
+            const dirMatch = text.match(dirRegex);
+            if (!dirMatch) return 0;
+            const segment = dirMatch[0]; 
+            const lengthExplicit = segment.match(/(?:بطول|طول)\s*[:]?\s*(\d+(\.\d+)?)/);
+            if (lengthExplicit) return parseFloat(lengthExplicit[1]);
+            const meterMatch = segment.match(/(\d+(\.\d+)?)\s*(?:متر|م|م\.)/);
+            if (meterMatch) return parseFloat(meterMatch[1]);
+            return 0;
+        };
+
+        const calculateGeometry = (n, s, e, w) => {
+            // 1. حساب الإحداثيات (True Rendering)
+            // نعتمد الجنوب كقاعدة (أفقي) والغرب كارتفاع (عمودي) للتبسيط
+            const coords = [
+                { x: 0, y: -w },      // Top Left
+                { x: n, y: -e },      // Top Right (تقريبي بناء على الشمال والشرق)
+                { x: s, y: 0 },       // Bottom Right
+                { x: 0, y: 0 }        // Bottom Left (Origin)
+            ];
+
+            // 2. توسيط الشكل
+            const centerX = s / 2;
+            const centerY = -Math.max(w, e) / 2;
+            const centeredCoords = coords.map(p => ({ x: p.x - centerX, y: p.y - centerY }));
+
+            // 3. الحسابات الهندسية الدقيقة
+            const calcArea = ((n + s) / 2) * ((e + w) / 2); // متوسط العرض * متوسط الطول
+            const perimeter = n + s + e + w;
+            
+            // حساب خطأ الإغلاق (Closure Error)
+            // الفرق بين الضلعين المتقابلين
+            const diffVertical = Math.abs(e - w);
+            const diffHorizontal = Math.abs(n - s);
+            // وتر الخطأ المحصل
+            const closureError = Math.sqrt(Math.pow(diffHorizontal, 2) + Math.pow(diffVertical, 2)).toFixed(2);
+
+            // 4. ViewBox
+            const maxWidth = Math.max(s, n) * 1.5;
+            const maxHeight = Math.max(e, w) * 1.5;
+            const viewBox = `${-maxWidth/2} ${-maxHeight/2} ${maxWidth} ${maxHeight}`;
+            const markerSize = Math.max(s, w, e) / 60;
+            const fontSize = Math.max(s, w, e) / 22;
+
+            return { coords: centeredCoords, calcArea, perimeter, closureError, viewBox, markerSize, fontSize };
+        };
+
+        // --- 2. COMPONENTS ---
+
+        function App() {
+            const defaultText = `صك ملكية تجريبي
+شمالاً: قطعة رقم 50 بطول 25 متر.
+جنوباً: شارع عرض 15م بطول 25 متر.
+شرقاً: قطعة رقم 52 بطول 10 متر.
+غرباً: ممر مشاة بطول 52 متر.`;
+
+            const [text, setText] = useState(defaultText);
+            const [data, setData] = useState(null);
+            const [logs, setLogs] = useState([]);
+            const [transform, setTransform] = useState({ x: 0, y: 0, k: 1 });
+            const [isDragging, setIsDragging] = useState(false);
+            const [lastPos, setLastPos] = useState({ x: 0, y: 0 });
+
+            const addLog = (msg, type) => {
+                const time = new Date().toLocaleTimeString('ar-SA');
+                setLogs(prev => [...prev, { msg, type, time }]);
+            };
+
+            const runAnalysis = () => {
+                setLogs([]); setData(null); setTransform({ x: 0, y: 0, k: 1 });
+                addLog("بدء المعالجة الجيومكانية...", "system");
+                
+                setTimeout(() => {
+                    const n = parseDimension(text, ['شمال']);
+                    const s = parseDimension(text, ['جنوب']);
+                    const e = parseDimension(text, ['شرق']);
+                    const w = parseDimension(text, ['غرب']);
+
+                    if(n && s && e && w) {
+                        const geo = calculateGeometry(n, s, e, w);
+                        setData({ ...geo, n, s, e, w });
+                        
+                        // إضافة التقرير للسجل
+                        addLog(`الأبعاد: ش${n} / ج${s} / ق${e} / غ${w}`, "success");
+                        if(geo.closureError > 0) {
+                            addLog(`تنبيه: يوجد انحراف في الإغلاق بمقدار ${geo.closureError}م`, "warning");
+                        } else {
+                            addLog("الشكل الهندسي مغلق ودقيق 100%", "success");
+                        }
+                    } else {
+                        addLog("فشل في استخراج البيانات. تحقق من النص.", "error");
+                    }
+                }, 500);
+            };
+
+            // GeoJSON Export
+            const exportGeoJSON = () => {
+                if(!data) return;
+                const json = {
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[
+                            [0, 0], [data.s, 0], [data.n, data.e], [0, data.w], [0, 0]
+                        ]]
+                    },
+                    "properties": { "area": data.calcArea, "error": data.closureError }
+                };
+                const blob = new Blob([JSON.stringify(json)], {type: "application/json"});
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url; a.download = "parcel_map.geojson";
+                a.click();
+                addLog("تم تصدير ملف GeoJSON", "success");
+            };
+
+            // Map Controls
+            const handleMouseDown = (e) => { setIsDragging(true); setLastPos({ x: e.clientX, y: e.clientY }); };
+            const handleMouseMove = (e) => {
+                if(!isDragging) return;
+                setTransform(t => ({ ...t, x: t.x + (e.clientX - lastPos.x), y: t.y + (e.clientY - lastPos.y) }));
+                setLastPos({ x: e.clientX, y: e.clientY });
+            };
+            const handleMouseUp = () => setIsDragging(false);
+            const handleWheel = (e) => {
+                const scale = e.deltaY > 0 ? 0.9 : 1.1;
+                setTransform(t => ({ ...t, k: t.k * scale }));
+            };
+
+            return (
+                <div className="flex flex-col h-screen bg-[#020408] text-white overflow-hidden">
+                    
+                    {/* Header */}
+                    <div className="h-16 bg-[#0a0f1e] border-b border-slate-800 flex items-center justify-between px-6 z-20">
+                        <div className="flex items-center gap-4">
+                            <div className="w-10 h-10 rounded bg-cyan-600 flex items-center justify-center font-bold text-xl shadow-lg shadow-cyan-500/20">G</div>
+                            <div>
+                                <h1 className="font-bold tracking-wide text-sm md:text-base">GIS AUTO-MAPPER</h1>
+                                <p className="text-[10px] text-cyan-400 font-mono">Deed Intelligence v7.0</p>
+                            </div>
+                        </div>
+                        <div className="text-right border-r-2 border-slate-700 pr-4 hidden md:block">
+                            <p className="text-[10px] text-slate-500 uppercase font-mono tracking-widest">System Architect</p>
+                            <p className="text-sm font-bold text-white neon-text">م. غازي أحمد</p>
+                        </div>
+                    </div>
+
+                    <div className="flex flex-1 overflow-hidden">
+                        
+                        {/* Sidebar */}
+                        <div className="w-[300px] bg-[#0a0f1e] border-l border-slate-800 z-10 flex flex-col shadow-2xl shrink-0">
+                            <div className="p-4 border-b border-slate-800">
+                                <label className="text-xs text-cyan-400 font-bold mb-2 block">نص الصك العقاري</label>
+                                <textarea 
+                                    className="w-full h-40 bg-[#020408] rounded p-3 text-xs font-mono text-slate-300 outline-none border border-slate-800 focus:border-cyan-500 transition-colors"
+                                    value={text} onChange={(e) => setText(e.target.value)}
+                                ></textarea>
+                                <button onClick={runAnalysis} className="w-full mt-3 py-2.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded font-bold text-xs transition-colors shadow-lg">
+                                    ⚡ تحليل ورسم الصك آلياً
+                                </button>
+                            </div>
+                            <div className="flex-1 overflow-y-auto p-3 space-y-1 bg-[#050810]">
+                                {logs.map((l, i) => (
+                                    <div key={i} className={`text-[10px] font-mono p-1 border-r-2 ${
+                                        l.type === 'error' ? 'border-red-500 text-red-400' : 
+                                        l.type === 'warning' ? 'border-amber-500 text-amber-400' : 
+                                        'border-cyan-500 text-cyan-400'
+                                    }`}>
+                                        {l.msg}
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Canvas */}
+                        <div className="flex-1 relative bg-[#020408] gis-grid cursor-move overflow-hidden"
+                             onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={handleMouseUp} onWheel={handleWheel}>
+                            
+                            {data ? (
+                                <svg width="100%" height="100%" viewBox={data.viewBox} className="no-select">
+                                    <g transform={`translate(${transform.x}, ${transform.y}) scale(${transform.k})`}>
+                                        <path 
+                                            d={`M ${data.coords[0].x} ${data.coords[0].y} L ${data.coords[1].x} ${data.coords[1].y} L ${data.coords[2].x} ${data.coords[2].y} L ${data.coords[3].x} ${data.coords[3].y} Z`}
+                                            fill="none" stroke="#22d3ee" strokeWidth={data.markerSize / 1.2}
+                                            className="neon-stroke" vectorEffect="non-scaling-stroke"
+                                        />
+                                        {data.coords.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r={data.markerSize} fill="#fff" />)}
+                                        <g fontSize={data.fontSize} fill="#fff" fontFamily="monospace" fontWeight="bold">
+                                            <text x={(data.coords[0].x + data.coords[1].x)/2} y={(data.coords[0].y + data.coords[1].y)/2 - data.markerSize*2} textAnchor="middle" className="neon-text">ش: {data.n}م</text>
+                                            <text x={(data.coords[3].x + data.coords[2].x)/2} y={(data.coords[3].y + data.coords[2].y)/2 + data.markerSize*3} textAnchor="middle" className="neon-text">ج: {data.s}م</text>
+                                            <text x={(data.coords[1].x + data.coords[2].x)/2 + data.markerSize*2} y={(data.coords[1].y + data.coords[2].y)/2} textAnchor="start" alignmentBaseline="middle" fill="#22d3ee">ش: {data.e}م</text>
+                                            <text x={(data.coords[0].x + data.coords[3].x)/2 - data.markerSize*2} y={(data.coords[0].y + data.coords[3].y)/2} textAnchor="end" alignmentBaseline="middle" fill="#22d3ee">غ: {data.w}م</text>
+                                        </g>
+                                    </g>
+                                </svg>
+                            ) : (
+                                <div className="absolute inset-0 flex items-center justify-center opacity-10 text-8xl select-none grayscale">🌍</div>
+                            )}
+
+                            {/* --- THE UNIFIED COMMAND DOCK (v7.0) --- */}
+                            {data && (
+                                <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-30 animate-in slide-in-from-bottom duration-500 w-[90%] max-w-[800px]">
+                                    <div className="glass-dock rounded-2xl flex items-center justify-between p-2 md:p-4 text-center divide-x divide-x-reverse divide-slate-700/50">
+                                        
+                                        {/* 1. المساحة المحسوبة (Calculated Area) - Cyan */}
+                                        <div className="flex-1 flex flex-col items-center justify-center">
+                                            <span className="text-[9px] md:text-[10px] text-slate-400 font-bold uppercase tracking-wider mb-1">المساحة المحسوبة</span>
+                                            <span className="text-lg md:text-2xl font-bold font-mono text-white">
+                                                {data.calcArea.toLocaleString()} <span className="text-xs text-cyan-500">م²</span>
+                                            </span>
+                                        </div>
+
+                                        {/* 2. المحيط (Perimeter) - Blue */}
+                                        <div className="flex-1 flex flex-col items-center justify-center">
+                                            <span className="text-[9px] md:text-[10px] text-slate-400 font-bold uppercase tracking-wider mb-1">المحيط</span>
+                                            <span className="text-lg md:text-2xl font-bold font-mono text-blue-200">
+                                                {data.perimeter.toLocaleString()} <span className="text-xs text-blue-500">م</span>
+                                            </span>
+                                        </div>
+
+                                        {/* 3. دقة الإغلاق (Closure Accuracy) - Warning/Success */}
+                                        <div className="flex-1 flex flex-col items-center justify-center">
+                                            <span className="text-[9px] md:text-[10px] text-slate-400 font-bold uppercase tracking-wider mb-1">دقة الإغلاق</span>
+                                            <div className="flex flex-col items-center">
+                                                <span className={`text-sm md:text-lg font-bold ${parseFloat(data.closureError) > 0 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                                                    {parseFloat(data.closureError) > 0 ? 'يوجد انحراف' : 'دقيق 100%'}
+                                                </span>
+                                                {parseFloat(data.closureError) > 0 && (
+                                                    <span className="text-[10px] font-mono text-amber-600 bg-amber-900/20 px-1 rounded mt-0.5">
+                                                        ERR: {data.closureError}m
+                                                    </span>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        {/* 4. التصدير (Export) - Purple Button */}
+                                        <div className="flex-1 flex items-center justify-center pl-2">
+                                            <button 
+                                                onClick={exportGeoJSON}
+                                                className="group flex flex-col items-center justify-center w-full h-full py-1 hover:bg-purple-900/20 rounded-lg transition-colors cursor-pointer border border-transparent hover:border-purple-500/30"
+                                            >
+                                                <span className="text-purple-400 text-lg mb-0.5 group-hover:translate-y-0.5 transition-transform">⇩</span>
+                                                <span className="text-[9px] font-bold text-slate-300 group-hover:text-purple-300">تصدير GIS</span>
+                                            </button>
+                                        </div>
+
+                                    </div>
+                                </div>
+                            )}
+
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
